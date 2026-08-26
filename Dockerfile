@@ -1,16 +1,21 @@
-FROM node:20-slim
+FROM node:20-bookworm-slim
 
-# Ставим ffmpeg в образ — именно этого не хватало (ошибка spawn ffmpeg ENOENT)
-RUN apt-get update && apt-get install -y ffmpeg && rm -rf /var/lib/apt/lists/*
+# ffmpeg из системных пакетов Debian
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Сначала зависимости — для кэша слоёв
 COPY package*.json ./
 RUN npm install --omit=dev
 
-# Затем весь остальной код
 COPY . .
 
+# Каталог для готовых видео
+RUN mkdir -p /app/public/output
+
+ENV NODE_ENV=production
 EXPOSE 3000
-CMD ["npm","start"]
+
+CMD ["node", "server.js"]
