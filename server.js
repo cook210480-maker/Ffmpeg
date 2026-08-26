@@ -1,81 +1,150 @@
-const express = require("express");
-const { execFile } = require("child_process");
-const { randomUUID } = require("crypto");
-const fs = require("fs/promises");
-const fss = require("fs");
-const path = require("path");
-const os = require("os");
+const express = require('express');
+const { spawn } = require('child_process');
+const crypto = require('crypto');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
+const os = require('os');
 
 const app = express();
-app.use(express.json({ limit: "5mb" }));
+app.use(express.json({ limit: '5mb' }));
 
-const PUBLIC_DIR = path.join(__dirname, "public");
-fss.mkdirSync(PUBLIC_DIR, { recursive: true });
-app.use("/videos", express.static(PUBLIC_DIR));
+const PORT = process.env.PORT || 3000;
+// Публичный базовый URL сервиса. На Railway задайте переменную PUBLIC_BASE_URL,
+// например https://ffmpeg-production-1fe1.up.railway.app
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+const OUTPUT_DIR = path.join(__dirname, 'public', 'output');
 
-async function download(url, dest) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`download failed ${res.status}: ${url}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  await fs.writeFile(dest, buf);
+// Отдаём готовые видео статикой: GET /output/<file>.mp4
+fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+app.use('/output', express.static(OUTPUT_DIR));
+
+app.get('/health', (_req, res) => res.json({ ok: true }));
+
+// Скачивание файла по URL во временный путь
+async function download(url, destPath) {
+  const resp = await fetch(url, { redirect: 'follow' });
+  if (!resp.ok) {
+    throw new Error(`Не удалось скачать ${url}: HTTP ${resp.status}`);
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (!buf.length) throw new Error(`Пустой файл по ссылке: ${url}`);
+  await fsp.writeFile(destPath, buf);
+  return destPath;
 }
 
-app.post("/render", async (req, res) => {
-  const { images = [], music_url, duration_sec = 15 } = req.body || {};
-  if (!Array.isArray(images) || images.length === 0) {
-    return res.status(400).json({ error: "images[] required" });
-  }
-  const job = randomUUID();
-  const work = path.join(os.tmpdir(), job);
-  await fs.mkdir(work, { recursive: true });
+// Запуск ffmpeg с полным сбором stderr
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    ff.stderr.on('data', (d) => { stderr += d.toString(); });
+    ff.on('error', reject);
+    ff.on('close', (code) => {
+      if (code === 0) resolve(stderr);
+      else reject(new Error(stderr || `ffmpeg завершился с кодом ${code}`));
+    });
+  });
+}
+
+app.post('/render', async (req, res) => {
+  const jobId = crypto.randomUUID();
+  const workDir = path.join(os.tmpdir(), jobId);
 
   try {
-    // скачиваем картинки
-    const imgFiles = [];
+    const body = req.body || {};
+    const images = Array.isArray(body.images) ? body.images.filter(Boolean) : [];
+    const musicUrl = body.music_url || null;
+    const totalDuration = Number(body.duration_sec) > 0 ? Number(body.duration_sec) : 15;
+    const width = Number(body.width) > 0 ? Math.round(Number(body.width)) : 900;
+    const height = Number(body.height) > 0 ? Math.round(Number(body.height)) : 1600;
+
+    if (images.length === 0) {
+      return res.status(400).json({ success: false, error: 'Не передан ни один image_url' });
+    }
+
+    await fsp.mkdir(workDir, { recursive: true });
+
+    // Скачиваем картинки
+    const imgPaths = [];
     for (let i = 0; i < images.length; i++) {
-      const f = path.join(work, `img${i}.jpg`);
-      await download(images[i], f);
-      imgFiles.push(f);
-    }
-    // музыка (необязательна)
-    let musicFile = null;
-    if (music_url) {
-      musicFile = path.join(work, "music.mp3");
-      await download(music_url, musicFile);
+      const p = path.join(workDir, `img${i}.img`);
+      await download(images[i], p);
+      imgPaths.push(p);
     }
 
-    const per = (duration_sec / imgFiles.length).toFixed(3);
-    const args = ["-y"];
-    imgFiles.forEach((f) => args.push("-loop", "1", "-t", per, "-i", f));
-    if (musicFile) args.push("-i", musicFile);
+    // Скачиваем музыку (если есть)
+    let musicPath = null;
+    if (musicUrl) {
+      musicPath = path.join(workDir, 'music.mp3');
+      try {
+        await download(musicUrl, musicPath);
+      } catch (e) {
+        musicPath = null; // без музыки, но видео всё равно соберём
+      }
+    }
 
-    // фильтр: каждую картинку кропаем в 1080x1920, затем concat
-    let filter = "";
-    imgFiles.forEach((_, i) => {
-      filter += `[${i}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v${i}];`;
+    const perImage = totalDuration / imgPaths.length; // длительность одного кадра
+    const outPath = path.join(OUTPUT_DIR, `${jobId}.mp4`);
+
+    // Формируем входы: каждая картинка зациклена на perImage секунд
+    const args = ['-y'];
+    for (const p of imgPaths) {
+      args.push('-loop', '1', '-t', perImage.toFixed(3), '-i', p);
+    }
+    if (musicPath) args.push('-i', musicPath);
+
+    // filter_complex: масштаб с сохранением пропорций + чёрные поля до width×height
+    const parts = [];
+    for (let i = 0; i < imgPaths.length; i++) {
+      parts.push(
+        `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
+        `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,` +
+        `setsar=1,fps=30,format=yuv420p[v${i}]`
+      );
+    }
+    const concatInputs = imgPaths.map((_, i) => `[v${i}]`).join('');
+    parts.push(`${concatInputs}concat=n=${imgPaths.length}:v=1:a=0[vout]`);
+
+    args.push('-filter_complex', parts.join(';'));
+    args.push('-map', '[vout]');
+    if (musicPath) args.push('-map', `${imgPaths.length}:a`);
+
+    // Кодек и — ГЛАВНОЕ — ограничение потоков, чтобы не убивало по памяти
+    args.push(
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '23',
+      '-pix_fmt', 'yuv420p',
+      '-threads', '2'
+    );
+    if (musicPath) {
+      args.push('-c:a', 'aac', '-b:a', '128k', '-shortest');
+    }
+    args.push('-movflags', '+faststart', outPath);
+
+    await runFfmpeg(args);
+
+    const stat = await fsp.stat(outPath);
+    const base = PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`;
+    const videoUrl = `${base}/output/${jobId}.mp4`;
+
+    res.json({
+      success: true,
+      video_url: videoUrl,
+      duration_sec: totalDuration,
+      width,
+      height,
+      size_bytes: stat.size,
     });
-    filter += imgFiles.map((_, i) => `[v${i}]`).join("") +
-      `concat=n=${imgFiles.length}:v=1:a=0[vout]`;
-
-    const out = path.join(PUBLIC_DIR, `${job}.mp4`);
-    args.push("-filter_complex", filter, "-map", "[vout]");
-    if (musicFile) args.push("-map", `${imgFiles.length}:a`, "-c:a", "aac", "-shortest");
-    args.push("-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "30",
-      "-t", String(duration_sec), out);
-
-    await new Promise((resolve, reject) => {
-      execFile("ffmpeg", args, { timeout: 110000 }, (err, _o, stderr) =>
-        err ? reject(new Error(stderr || err.message)) : resolve());
-    });
-
-    const base = `${req.protocol}://${req.get("host")}`;
-    res.json({ video_url: `${base}/videos/${job}.mp4` });
-  } catch (e) {
-    res.status(500).json({ error: String(e.message || e) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err && err.message ? err.message : err) });
   } finally {
-    fs.rm(work, { recursive: true, force: true }).catch(() => {});
+    // Чистим временные файлы (готовое видео лежит в OUTPUT_DIR отдельно)
+    fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 
-app.get("/", (_req, res) => res.send("ok"));
-app.listen(process.env.PORT || 3000, () => console.log("ffmpeg render up"));
+app.listen(PORT, () => {
+  console.log(`ffmpeg render service on :${PORT}`);
+});
